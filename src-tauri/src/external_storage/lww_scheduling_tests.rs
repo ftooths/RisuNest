@@ -166,7 +166,7 @@ fn a_checkpoint_receive_that_renews_its_admission_stages_pages_with_the_renewed_
             let receive = receiver.receive_requests_limited(store, 0.into(), &cache, 10, &cancel);
             let ageing = async {
                 barrier.reached.notified().await;
-                receiver.age_clock_for_test(std::time::Duration::from_secs(16 * 60));
+                receiver.age_clock_for_test(std::time::Duration::from_millis(crate::external_storage::clock::SAMPLE_LIFETIME_MS + 60_000));
                 requests.record_sample_for_test(&receiver.repository.account, HttpClockSample::current_for_test());
                 provider.clear_read_barrier(&barrier);
             };

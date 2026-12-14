@@ -1421,7 +1421,7 @@ fn a_binding_whose_admission_ages_after_the_published_state_was_read_still_stage
         let staging = receiver.stage_binding(store, &header, &inspection, &cancel);
         let ageing = async {
             barrier.reached.notified().await;
-            receiver.age_clock_for_test(std::time::Duration::from_secs(16 * 60));
+            receiver.age_clock_for_test(std::time::Duration::from_millis(crate::external_storage::clock::SAMPLE_LIFETIME_MS + 60_000));
             provider.clear_read_barrier(&barrier);
         };
         tokio::pin!(staging);

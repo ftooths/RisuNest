@@ -250,7 +250,24 @@ async fn retry_clock_failure(session: &mut Session, error: ProviderError) -> Res
         return Err(error);
     }
     let engine = session.engine.as_ref().ok_or_else(lww_segment::corrupt)?;
-    if session.clock_refresh_attempted || engine.clock_renewal.failed() {
+    if engine.clock_renewal.failed() {
+        return Err(super::clock::after_refresh(error));
+    }
+    if session.clock_refresh_attempted {
+        // Long transfers can outlive the admitted sample after the single refresh
+        // was spent. A server Date observed after control resumed is still a
+        // fresh, validated proof, so admit it instead of failing the round.
+        let expired = error.cause.0.as_deref().is_some_and(|detail| detail.contains("stage=admission"));
+        if expired {
+            let engine = session.engine.as_mut().ok_or_else(lww_segment::corrupt)?;
+            let requests = &session.dependencies.as_ref().ok_or_else(lww_segment::corrupt)?.requests;
+            if let Ok(Some(sample)) = requests.clock_sample_after(&engine.repository.account, session.fresh_after) {
+                if engine.admit(&sample).is_ok() && engine.admitted_upper().is_ok() {
+                    return Ok(());
+                }
+                engine.invalidate_clock();
+            }
+        }
         return Err(super::clock::after_refresh(error));
     }
     if engine.admitted_upper().is_ok() {
@@ -1037,7 +1054,7 @@ mod tests {
             connect_with(root.path(), &stored, &mut session, open_fixture(&stored, &opens)).await.unwrap();
             // An aged admission renews from a sample the connection's own traffic recorded.
             let mut aged = super::super::lww_engine::Admission::synthetic(runtime::now_ms());
-            aged.age_for_test(std::time::Duration::from_secs(16 * 60));
+            aged.age_for_test(std::time::Duration::from_millis(crate::external_storage::clock::SAMPLE_LIFETIME_MS + 60_000));
             session.engine.as_mut().unwrap().admission = Some(aged);
             let account = session.engine.as_ref().unwrap().repository.account.clone();
             session.dependencies.as_ref().unwrap().requests

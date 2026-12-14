@@ -1595,7 +1595,7 @@ pub(super) mod tests {
                 }
                 let requests=std::sync::Arc::new(RequestState::default());
                 f.sender.clock_renewal=ClockRenewal::from_requests(requests.clone());
-                f.sender.age_clock_for_test(Duration::from_secs(16*60));
+                f.sender.age_clock_for_test(Duration::from_millis(crate::external_storage::clock::SAMPLE_LIFETIME_MS + 60_000));
                 requests.record_sample_for_test(&f.sender.repository.account,HttpClockSample::current_for_test());
                 let directory=tempfile::tempdir().unwrap();
                 let (first,second)=collect_after_grace(&f,directory.path()).await;

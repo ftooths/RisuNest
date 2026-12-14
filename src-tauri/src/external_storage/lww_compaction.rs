@@ -693,7 +693,7 @@ mod tests {
                 let requests=std::sync::Arc::new(RequestState::default());
                 f.sender.clock_renewal=ClockRenewal::from_requests(requests.clone());
                 let age=|engine:&ExternalLwwEngine| {
-                    engine.age_clock_for_test(std::time::Duration::from_secs(16*60));
+                    engine.age_clock_for_test(std::time::Duration::from_millis(crate::external_storage::clock::SAMPLE_LIFETIME_MS + 60_000));
                     requests.record_sample_for_test(&engine.repository.account,HttpClockSample::current_for_test());
                 };
                 let id=uuid::Uuid::new_v4().to_string();
