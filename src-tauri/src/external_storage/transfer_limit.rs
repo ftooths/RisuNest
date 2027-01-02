@@ -101,6 +101,7 @@ pub(crate) fn wrap(root: &Path, connection_id: &str, provider: Arc<dyn Provider>
 struct LimitedProvider { provider: Arc<dyn Provider>, limiter: Arc<Limiter> }
 impl Provider for LimitedProvider {
     fn transfer_concurrency(&self) -> usize { self.limiter.target() }
+    fn resume_vault(&self) -> Option<Arc<dyn super::auth::SecretVault>> { self.provider.resume_vault() }
     fn progress_stage(&self, stage: &'static str) { self.provider.progress_stage(stage) }
     fn preparation_progress(&self) -> Arc<PhaseProgress> { self.provider.preparation_progress() }
     fn open_repository<'a>(&'a self, c: &'a ConnectionConfig, s: &'a SecretRef, m: OpenMode, x: &'a Cancellation) -> ProviderFuture<'a, (RepositoryHandle, Capabilities)> { self.provider.open_repository(c,s,m,x) }

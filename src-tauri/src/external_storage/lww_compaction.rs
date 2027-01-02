@@ -609,22 +609,34 @@ impl ExternalLwwEngine {
         let fingerprint=capture.content_fingerprint(&risunest_external_storage_format::format::library_fingerprint_domain()).map_err(error)?;
         let mut journal=super::journal::TransferJournal::open(&directory.join("journal"),super::journal::JobIdentity{job_id:job_id.into(),connection_id:self.connection_id.clone(),repository_id:self.repository.repository_id.clone(),capture_id:job_id.into(),capture:identity.clone()}).map_err(error)?;
         let limits=super::packaging::PackageLimits::from_capabilities(capabilities)?;
-        let (asset_catalogs,mut pins)=self.compact_asset_catalogs(std::mem::take(&mut state.asset_catalogs),&live,conservative,directory,limits,&mut journal,cancel,protection).await?;
-        let standalone_bodies=state.standalone.into_iter().filter(|(hash,_)|conservative || live.contains(hash)).collect();
-        let created_at_ms=self.renewable_upper(cancel).await?;
-        let metadata=super::packaging::SnapshotMetadata { snapshot_id:job_id.into(),repository_id:segment::format_repository_id(&self.repository.repository_id).into_owned(),library_id:self.library.clone(),author_device_id:writer.into(),created_at_ms,logical_revision:0,parent_snapshot_id:None,content_fingerprint:fingerprint,
-            purpose:super::packaging::SnapshotPurpose::LwwCheckpoint { covered_prefixes:state.catalog.coverage.clone(),state_identity:state.catalog.identity()?,asset_catalogs,standalone_bodies } };
-        let captured=CapturedSnapshot{id:job_id.into(),identity:identity.clone(),catalog:capture,projected_records:count,shared:true};
-        let completed=super::packaging::package_and_upload_protected(captured,Vec::new(),directory,&directory.join("cache"),metadata,&self.root_key,limits,None,&mut journal,self.provider.as_ref(),&self.repository,&self.provider.preparation_progress(),cancel,protection).await?;
+        let covered_prefixes=state.catalog.coverage.clone();
+        let state_identity=state.catalog.identity()?;
         #[cfg(test)]
-        let completed={
-            let mut completed=completed;
-            completed.compaction_catalog_merge_visits=Some(state.catalog.visited);
-            completed.compaction_capture_rows=Some(u64::try_from(count).map_err(error)?);
-            completed
-        };
-        if let Some(pins)=pins.as_mut() {pins.release()?;}
-        Ok(completed)
+        let compaction_catalog_merge_visits=state.catalog.visited;
+        let asset_catalogs_in=std::mem::take(&mut state.asset_catalogs);
+        let standalone_bodies=state.standalone.into_iter().filter(|(hash,_)|conservative || live.contains(hash)).collect();
+        drop(state.catalog);
+        let outcome: Result<super::packaging::CompletedSnapshot> = async {
+            let (asset_catalogs,mut pins)=self.compact_asset_catalogs(asset_catalogs_in,&live,conservative,directory,limits,&mut journal,cancel,protection).await?;
+            let created_at_ms=self.renewable_upper(cancel).await?;
+            let metadata=super::packaging::SnapshotMetadata { snapshot_id:job_id.into(),repository_id:segment::format_repository_id(&self.repository.repository_id).into_owned(),library_id:self.library.clone(),author_device_id:writer.into(),created_at_ms,logical_revision:0,parent_snapshot_id:None,content_fingerprint:fingerprint,
+                purpose:super::packaging::SnapshotPurpose::LwwCheckpoint { covered_prefixes,state_identity,asset_catalogs,standalone_bodies } };
+            let captured=CapturedSnapshot{id:job_id.into(),identity:identity.clone(),catalog:capture,projected_records:count,shared:true};
+            let completed=super::packaging::package_and_upload_protected(captured,Vec::new(),directory,&directory.join("cache"),metadata,&self.root_key,limits,None,&mut journal,self.provider.as_ref(),&self.repository,&self.provider.preparation_progress(),cancel,protection).await?;
+            #[cfg(test)]
+            let completed={
+                let mut completed=completed;
+                completed.compaction_catalog_merge_visits=Some(compaction_catalog_merge_visits);
+                completed.compaction_capture_rows=Some(u64::try_from(count).map_err(error)?);
+                completed
+            };
+            if let Some(pins)=pins.as_mut() {pins.release()?;}
+            Ok(completed)
+        }.await;
+        if let Some(vault) = self.provider.resume_vault() {
+            let _ = journal.release_all_sessions(vault.as_ref()).await;
+        }
+        outcome
     }
 }
 

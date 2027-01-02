@@ -611,10 +611,18 @@ pub(super) fn checkpoint(connection: &Connection, mode: CheckpointMode) -> Store
         CheckpointMode::Passive => ("PASSIVE", false),
         CheckpointMode::Truncate => ("TRUNCATE", true),
     };
-    let (busy, _, _): (i64, i64, i64) =
+    let started = Instant::now();
+    let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
         connection.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
+    if started.elapsed() >= std::time::Duration::from_secs(5) {
+        crate::nlog!(
+            "warn",
+            "slow-operation: wal_checkpoint({mode}) took {} ms (busy={busy}, log={log_frames}, checkpointed={checkpointed_frames})",
+            started.elapsed().as_millis()
+        );
+    }
     if reject_busy && busy != 0 {
         return Err(StoreError::Store {
             message: "truncate checkpoint could not complete because the database is busy"

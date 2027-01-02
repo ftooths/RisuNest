@@ -116,6 +116,51 @@ index 66f6795d8..9d560a67e 100644
      let mut bad = sample(); bad.target_ms += MAX_CLOCK_SKEW_MS;
      assert_eq!(bad.admit().unwrap_err(), WireError("clock-skew"));
      for movement in [-5001_i64, -5000, -4999, 0, 4999, 5000, 5001] {
+diff --git a/src-tauri/src/cleanup_secrets.rs b/src-tauri/src/cleanup_secrets.rs
+index 524b88f2d..810935c5d 100644
+--- a/src-tauri/src/cleanup_secrets.rs
++++ b/src-tauri/src/cleanup_secrets.rs
+@@ -175,11 +175,17 @@ pub(crate) fn ids(root: &Path, purpose: Purpose) -> Result<Vec<String>, String>
+         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+         Err(_) => return Err("secret-index-unavailable".into()),
+     }
++    let prefix = format!("{}--", purpose.name());
+     let mut ids = Vec::new();
+     for file in fs::read_dir(&directory).map_err(|_| "secret-index-unavailable")? {
+-        let path = file.map_err(|_| "secret-index-unavailable")?.path();
+-        if let Ok(entry) = read_inventory_entry(root, &path, true) {
+-            if entry.purpose == purpose { ids.push(entry.id); }
++        let entry = file.map_err(|_| "secret-index-unavailable")?;
++        let name = entry.file_name();
++        let Some(name) = name.to_str() else { continue };
++        if !name.starts_with(&prefix) || !name.ends_with(".json") {
++            continue;
++        }
++        if let Ok(parsed) = read_inventory_entry(root, &entry.path(), true) {
++            if parsed.purpose == purpose { ids.push(parsed.id); }
+         }
+     }
+     Ok(ids)
+@@ -476,4 +482,19 @@ mod tests {
+             fs::remove_file(path).unwrap();
+         }
+     }
++
++    #[test]
++    fn ids_filters_by_purpose_prefix_without_reading_unrelated_entries() {
++        let root = tempfile::tempdir().unwrap();
++        let server_id = uuid::Uuid::new_v4().to_string();
++        let provider_id = uuid::Uuid::new_v4().to_string();
++        tracked_write(root.path(), Purpose::ServerSync, &server_id, || Ok(())).unwrap();
++        tracked_write(root.path(), Purpose::Provider, &provider_id, || Ok(())).unwrap();
++        let directory = ensure_directory(root.path()).unwrap();
++        // Even a corrupt provider entry or unrelated file must not interfere with Purpose::ServerSync listing.
++        fs::write(directory.join("provider--corrupt.json"), b"{").unwrap();
++        fs::write(directory.join("unrelated.txt"), b"x").unwrap();
++        assert_eq!(ids(root.path(), Purpose::ServerSync).unwrap(), vec![server_id]);
++        assert_eq!(ids(root.path(), Purpose::Provider).unwrap(), vec![provider_id]);
++    }
+ }
 diff --git a/src-tauri/src/external_storage/cleanup.rs b/src-tauri/src/external_storage/cleanup.rs
 index 99845f23a..4f41b88bb 100644
 --- a/src-tauri/src/external_storage/cleanup.rs
@@ -157,6 +202,209 @@ index 9e079f96f..b2e15af5c 100644
          super::super::transfer_limit::set_limit(root.path(), &stored.id, 16).unwrap();
          assert_eq!(super::super::transfer_limit::effective_limit(root.path(), &stored.id).unwrap(), 16);
          for invalid in [0, 17, usize::MAX] {
+diff --git a/src-tauri/src/external_storage/contract.rs b/src-tauri/src/external_storage/contract.rs
+index 7836976c4..8eb761246 100644
+--- a/src-tauri/src/external_storage/contract.rs
++++ b/src-tauri/src/external_storage/contract.rs
+@@ -548,7 +548,7 @@ pub(crate) struct HeadReceipt {
+     pub complete: bool,
+ }
+ /// Capability URLs stay in the vault; S3 progress alone cannot authorize requests.
+-#[derive(Clone, Serialize, Deserialize)]
++#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+ #[serde(tag = "kind", content = "value", rename_all = "camelCase", deny_unknown_fields)]
+ pub(crate) enum ResumeData {
+     Secret(String),
+@@ -621,8 +621,26 @@ pub(crate) enum ProviderOperation {
+ }
+ /// One call represents one provider operation. Each SDK subrequest, session
+ /// control call and explicit owner retry passes the one-dispatch HTTP boundary.
++pub(crate) async fn release_resume_secret(provider: &dyn Provider, resume: Option<&ResumeState>) {
++    if let (Some(vault), Some(ResumeData::Secret(reference))) =
++        (provider.resume_vault(), resume.map(|state| &state.data))
++    {
++        let _ = vault.remove(&SecretRef(reference.clone())).await;
++    }
++}
++
++pub(crate) async fn release_secret_refs(provider: &dyn Provider, refs: &[String]) {
++    if refs.is_empty() { return; }
++    if let Some(vault) = provider.resume_vault() {
++        for reference in refs {
++            let _ = vault.remove(&SecretRef(reference.clone())).await;
++        }
++    }
++}
++
+ pub(crate) trait Provider: Send + Sync {
+     fn transfer_concurrency(&self) -> usize { 1 }
++    fn resume_vault(&self) -> Option<std::sync::Arc<dyn super::auth::SecretVault>> { None }
+     fn progress_stage(&self, _stage: &'static str) {}
+     fn preparation_progress(&self) -> std::sync::Arc<super::phase_progress::PhaseProgress> {
+         super::phase_progress::PhaseProgress::silent()
+diff --git a/src-tauri/src/external_storage/descriptor.rs b/src-tauri/src/external_storage/descriptor.rs
+index 52d617fa2..64e450a26 100644
+--- a/src-tauri/src/external_storage/descriptor.rs
++++ b/src-tauri/src/external_storage/descriptor.rs
+@@ -108,27 +108,31 @@ pub(crate) async fn upload(
+         sha256: digest,
+     };
+     let resume = provider.begin_upload(repository, &intent, cancel).await?;
+-    let receipt = match provider
+-        .create_object(repository, &intent, &source, resume.as_ref(), cancel)
+-        .await
+-    {
+-        Ok(receipt) => receipt,
+-        Err(error) if matches!(error.kind, ErrorKind::Transient) => {
+-            match provider
+-                .reconcile_upload(repository, &intent, resume.as_ref(), cancel)
+-                .await?
+-            {
+-                UploadResolution::Complete(receipt) => receipt,
+-                UploadResolution::Conflict => {
+-                    return Err(ProviderError::new(ErrorKind::PreconditionFailed))
+-                }
+-                UploadResolution::Resumable(_) | UploadResolution::RestartRequired => {
+-                    return Err(error)
++    let outcome: Result<super::contract::ObjectReceipt> = async {
++        match provider
++            .create_object(repository, &intent, &source, resume.as_ref(), cancel)
++            .await
++        {
++            Ok(receipt) => Ok(receipt),
++            Err(error) if matches!(error.kind, ErrorKind::Transient) => {
++                match provider
++                    .reconcile_upload(repository, &intent, resume.as_ref(), cancel)
++                    .await?
++                {
++                    UploadResolution::Complete(receipt) => Ok(receipt),
++                    UploadResolution::Conflict => {
++                        Err(ProviderError::new(ErrorKind::PreconditionFailed))
++                    }
++                    UploadResolution::Resumable(_) | UploadResolution::RestartRequired => {
++                        Err(error)
++                    }
+                 }
+             }
++            Err(error) => Err(error),
+         }
+-        Err(error) => return Err(error),
+-    };
++    }.await;
++    super::contract::release_resume_secret(provider, resume.as_ref()).await;
++    let receipt = outcome?;
+     if !receipt.complete || receipt.byte_length != intent.byte_length {
+         return Err(corrupt());
+     }
+diff --git a/src-tauri/src/external_storage/journal.rs b/src-tauri/src/external_storage/journal.rs
+index 63689737a..a28111c4f 100644
+--- a/src-tauri/src/external_storage/journal.rs
++++ b/src-tauri/src/external_storage/journal.rs
+@@ -1277,6 +1277,61 @@ impl TransferJournal {
+         }
+         Ok(())
+     }
++
++    /// Releases every sealed upload session in an ephemeral journal (completed
++    /// or not) right before its temporary directory is discarded.
++    pub(crate) async fn release_all_sessions(
++        &mut self,
++        vault: &dyn super::auth::SecretVault,
++    ) -> Result<()> {
++        let entries = {
++            let mut query = self.db.prepare("SELECT id,resume FROM objects WHERE resume IS NOT NULL").map_err(storage)?;
++            let rows = query
++                .query_map([], |row| {
++                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
++                })
++                .map_err(storage)?;
++            rows.collect::<std::result::Result<Vec<_>, _>>()
++                .map_err(storage)?
++        };
++        for (id, encoded) in entries {
++            if let Ok(resume) = serde_json::from_str::<StoredResume>(&encoded) {
++                if let super::contract::ResumeData::Secret(reference) = resume.data {
++                    let _ = vault.remove(&SecretRef(reference)).await;
++                }
++            }
++            let _ = self.db.execute("UPDATE objects SET resume=NULL WHERE id=?1", [id]);
++        }
++        Ok(())
++    }
++
++    /// Read-only scan of all `ResumeData::Secret` references stored in
++    /// `directory/transfers.sqlite`, used before an ended publication directory
++    /// is deleted so callers can remove them after durability commits.
++    pub(crate) fn collect_secret_refs(directory: &Path) -> Vec<String> {
++        let path = directory.join("transfers.sqlite");
++        if !path.is_file() {
++            return Vec::new();
++        }
++        let Ok(db) = crate::sqlite_open::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
++            return Vec::new();
++        };
++        let Ok(mut query) = db.prepare("SELECT resume FROM objects WHERE resume IS NOT NULL") else {
++            return Vec::new();
++        };
++        let Ok(rows) = query.query_map([], |row| row.get::<_, String>(0)) else {
++            return Vec::new();
++        };
++        let mut refs = Vec::new();
++        for encoded in rows.flatten() {
++            if let Ok(resume) = serde_json::from_str::<StoredResume>(&encoded) {
++                if let super::contract::ResumeData::Secret(reference) = resume.data {
++                    refs.push(reference);
++                }
++            }
++        }
++        refs
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/src-tauri/src/external_storage/leases.rs b/src-tauri/src/external_storage/leases.rs
+index f8755f284..43adfadc1 100644
+--- a/src-tauri/src/external_storage/leases.rs
++++ b/src-tauri/src/external_storage/leases.rs
+@@ -481,21 +481,25 @@ async fn create_lease(
+         ledger.record(&context.descriptor.repository_id, context.connection_id, &object_id, &document)?;
+     }
+     let resume = control_request(cancel, context.provider.begin_upload(context.repository, &intent, cancel)).await?;
+-    let receipt = match control_request(cancel, context.provider.create_object(
+-        context.repository, &intent, &source, resume.as_ref(), cancel,
+-    )).await {
+-        Ok(receipt) => receipt,
+-        Err(error) if error.kind == ErrorKind::Transient => {
+-            match control_request(cancel, context.provider.reconcile_upload(
+-                context.repository, &intent, resume.as_ref(), cancel,
+-            )).await? {
+-                UploadResolution::Complete(receipt) => receipt,
+-                UploadResolution::Conflict => return Err(corrupt()),
+-                _ => return Err(error),
++    let outcome: Result<ObjectReceipt> = async {
++        match control_request(cancel, context.provider.create_object(
++            context.repository, &intent, &source, resume.as_ref(), cancel,
++        )).await {
++            Ok(receipt) => Ok(receipt),
++            Err(error) if error.kind == ErrorKind::Transient => {
++                match control_request(cancel, context.provider.reconcile_upload(
++                    context.repository, &intent, resume.as_ref(), cancel,
++                )).await? {
++                    UploadResolution::Complete(receipt) => Ok(receipt),
++                    UploadResolution::Conflict => Err(corrupt()),
++                    _ => Err(error),
++                }
+             }
++            Err(error) => Err(error),
+         }
+-        Err(error) => return Err(error),
+-    };
++    }.await;
++    super::contract::release_resume_secret(context.provider, resume.as_ref()).await;
++    let receipt = outcome?;
+     validate_receipt(&intent, context.repository, &receipt)?;
+     let (confirmed_id, confirmed) = read_lease(context, &receipt, cancel).await?;
+     let after = context.clock.reading();
 diff --git a/src-tauri/src/external_storage/lww_commands.rs b/src-tauri/src/external_storage/lww_commands.rs
 index 83868da51..f2db039fb 100644
 --- a/src-tauri/src/external_storage/lww_commands.rs
@@ -197,10 +445,60 @@ index 83868da51..f2db039fb 100644
              let account = session.engine.as_ref().unwrap().repository.account.clone();
              session.dependencies.as_ref().unwrap().requests
 diff --git a/src-tauri/src/external_storage/lww_compaction.rs b/src-tauri/src/external_storage/lww_compaction.rs
-index e7545b874..c73d7e28f 100644
+index e7545b874..666428008 100644
 --- a/src-tauri/src/external_storage/lww_compaction.rs
 +++ b/src-tauri/src/external_storage/lww_compaction.rs
-@@ -692,7 +692,7 @@ mod tests {
+@@ -609,22 +609,34 @@ impl ExternalLwwEngine {
+         let fingerprint=capture.content_fingerprint(&risunest_external_storage_format::format::library_fingerprint_domain()).map_err(error)?;
+         let mut journal=super::journal::TransferJournal::open(&directory.join("journal"),super::journal::JobIdentity{job_id:job_id.into(),connection_id:self.connection_id.clone(),repository_id:self.repository.repository_id.clone(),capture_id:job_id.into(),capture:identity.clone()}).map_err(error)?;
+         let limits=super::packaging::PackageLimits::from_capabilities(capabilities)?;
+-        let (asset_catalogs,mut pins)=self.compact_asset_catalogs(std::mem::take(&mut state.asset_catalogs),&live,conservative,directory,limits,&mut journal,cancel,protection).await?;
+-        let standalone_bodies=state.standalone.into_iter().filter(|(hash,_)|conservative || live.contains(hash)).collect();
+-        let created_at_ms=self.renewable_upper(cancel).await?;
+-        let metadata=super::packaging::SnapshotMetadata { snapshot_id:job_id.into(),repository_id:segment::format_repository_id(&self.repository.repository_id).into_owned(),library_id:self.library.clone(),author_device_id:writer.into(),created_at_ms,logical_revision:0,parent_snapshot_id:None,content_fingerprint:fingerprint,
+-            purpose:super::packaging::SnapshotPurpose::LwwCheckpoint { covered_prefixes:state.catalog.coverage.clone(),state_identity:state.catalog.identity()?,asset_catalogs,standalone_bodies } };
+-        let captured=CapturedSnapshot{id:job_id.into(),identity:identity.clone(),catalog:capture,projected_records:count,shared:true};
+-        let completed=super::packaging::package_and_upload_protected(captured,Vec::new(),directory,&directory.join("cache"),metadata,&self.root_key,limits,None,&mut journal,self.provider.as_ref(),&self.repository,&self.provider.preparation_progress(),cancel,protection).await?;
++        let covered_prefixes=state.catalog.coverage.clone();
++        let state_identity=state.catalog.identity()?;
+         #[cfg(test)]
+-        let completed={
+-            let mut completed=completed;
+-            completed.compaction_catalog_merge_visits=Some(state.catalog.visited);
+-            completed.compaction_capture_rows=Some(u64::try_from(count).map_err(error)?);
+-            completed
+-        };
+-        if let Some(pins)=pins.as_mut() {pins.release()?;}
+-        Ok(completed)
++        let compaction_catalog_merge_visits=state.catalog.visited;
++        let asset_catalogs_in=std::mem::take(&mut state.asset_catalogs);
++        let standalone_bodies=state.standalone.into_iter().filter(|(hash,_)|conservative || live.contains(hash)).collect();
++        drop(state.catalog);
++        let outcome: Result<super::packaging::CompletedSnapshot> = async {
++            let (asset_catalogs,mut pins)=self.compact_asset_catalogs(asset_catalogs_in,&live,conservative,directory,limits,&mut journal,cancel,protection).await?;
++            let created_at_ms=self.renewable_upper(cancel).await?;
++            let metadata=super::packaging::SnapshotMetadata { snapshot_id:job_id.into(),repository_id:segment::format_repository_id(&self.repository.repository_id).into_owned(),library_id:self.library.clone(),author_device_id:writer.into(),created_at_ms,logical_revision:0,parent_snapshot_id:None,content_fingerprint:fingerprint,
++                purpose:super::packaging::SnapshotPurpose::LwwCheckpoint { covered_prefixes,state_identity,asset_catalogs,standalone_bodies } };
++            let captured=CapturedSnapshot{id:job_id.into(),identity:identity.clone(),catalog:capture,projected_records:count,shared:true};
++            let completed=super::packaging::package_and_upload_protected(captured,Vec::new(),directory,&directory.join("cache"),metadata,&self.root_key,limits,None,&mut journal,self.provider.as_ref(),&self.repository,&self.provider.preparation_progress(),cancel,protection).await?;
++            #[cfg(test)]
++            let completed={
++                let mut completed=completed;
++                completed.compaction_catalog_merge_visits=Some(compaction_catalog_merge_visits);
++                completed.compaction_capture_rows=Some(u64::try_from(count).map_err(error)?);
++                completed
++            };
++            if let Some(pins)=pins.as_mut() {pins.release()?;}
++            Ok(completed)
++        }.await;
++        if let Some(vault) = self.provider.resume_vault() {
++            let _ = journal.release_all_sessions(vault.as_ref()).await;
++        }
++        outcome
+     }
+ }
+ 
+@@ -692,7 +704,7 @@ mod tests {
                  let requests=std::sync::Arc::new(RequestState::default());
                  f.sender.clock_renewal=ClockRenewal::from_requests(requests.clone());
                  let age=|engine:&ExternalLwwEngine| {
@@ -210,7 +508,7 @@ index e7545b874..c73d7e28f 100644
                  };
                  let id=uuid::Uuid::new_v4().to_string();
 diff --git a/src-tauri/src/external_storage/lww_engine.rs b/src-tauri/src/external_storage/lww_engine.rs
-index b9de9924a..68c8ead59 100644
+index b9de9924a..26de02b8b 100644
 --- a/src-tauri/src/external_storage/lww_engine.rs
 +++ b/src-tauri/src/external_storage/lww_engine.rs
 @@ -535,7 +535,7 @@ mod admission_clock_tests {
@@ -237,7 +535,213 @@ index b9de9924a..68c8ead59 100644
          assert_eq!(admission.upper().unwrap_err().kind, ErrorKind::ClockSkew);
      }
  
-@@ -2377,20 +2378,57 @@ impl ExternalLwwEngine {
+@@ -789,6 +790,23 @@ impl ExternalLwwEngine {
+             sha256: segment::digest(bytes),
+         }
+     }
++    fn collect_publication_secret_refs(root: &std::path::Path, publication: &SealedPublication) -> Vec<String> {
++        let mut refs = Vec::new();
++        if let Some(super::contract::ResumeData::Secret(reference)) = publication.resume.as_ref().map(|state| &state.data) {
++            refs.push(reference.clone());
++        }
++        for body in &publication.bodies {
++            if let Some(super::contract::ResumeData::Secret(reference)) = body.resume.as_ref().map(|state| &state.data) {
++                refs.push(reference.clone());
++            }
++        }
++        if let Some(job) = &publication.asset_job {
++            let dir = root.join("external-storage").join("lww-publications").join(&job.job_id);
++            refs.extend(super::journal::TransferJournal::collect_secret_refs(&dir));
++            refs.extend(super::journal::TransferJournal::collect_secret_refs(&dir.join("data")));
++        }
++        refs
++    }
+     fn resume(state: &UploadState) -> ResumeState {
+         ResumeState {
+             data: state.data.clone(),
+@@ -1149,10 +1167,12 @@ impl ExternalLwwEngine {
+                 if publication.dispatched {
+                     return Err(super::clock::future_change("publish", future.stamp.physical_ms.0, upper));
+                 }
++                let leaked_refs = Self::collect_publication_secret_refs(store.repository_root(), &publication);
+                 self.repair_unsent(store, authority, &publication.entries)?;
+                 store
+                     .external_lww_abandon_unsent(&self.target_scope(), &writer)
+                     .map_err(store_error)?;
++                super::contract::release_secret_refs(self.provider.as_ref(), &leaked_refs).await;
+                 if let Some(job) = &publication.asset_job {
+                     crate::asset_repository::job_pins::DurableCasJob::open(store.repository_root(), &job.job_id)
+                         .and_then(|mut pins| pins.release(crate::asset_repository::job_pins::CasReleaseOutcome::Aborted))
+@@ -1318,14 +1338,27 @@ impl ExternalLwwEngine {
+                     // Written under the data root of the run that froze it.
+                     source:super::content_store::ObjectSource::File(crate::app_paths::relocated_external_storage_path(&control.source,&root)),
+                 }).collect();
+-                let completed=super::packaging::package_and_upload_control_catalog(
++                let upload_result = super::packaging::package_and_upload_control_catalog(
+                     sources,&root,&self.connection_root.join("external-storage").join("package-cache").join(&self.connection_id),
+                     &self.root_key,super::packaging::PackageLimits::from_capabilities(&self.capabilities)?,
+                     &mut journal,self.provider.as_ref(),&self.repository,
+                     &self.provider.preparation_progress(),cancel,protection,
+-                ).await?;
+-                publication.data_catalogs.push(completed.catalog);
+-                store.external_lww_persist(&publication,&sealed).map_err(store_error)?;
++                ).await;
++                match upload_result {
++                    Ok(completed) => {
++                        publication.data_catalogs.push(completed.catalog);
++                        store.external_lww_persist(&publication,&sealed).map_err(store_error)?;
++                        if let Some(vault) = self.provider.resume_vault() {
++                            let _ = journal.release_completed_sessions(vault.as_ref()).await;
++                        }
++                    }
++                    Err(error) => {
++                        if let Some(vault) = self.provider.resume_vault() {
++                            let _ = journal.release_completed_sessions(vault.as_ref()).await;
++                        }
++                        return Err(error);
++                    }
++                }
+             }
+             for catalog in &publication.data_catalogs {
+                 store.external_lww_witness_data_catalog(&self.target_scope(),catalog,
+@@ -1371,15 +1404,28 @@ impl ExternalLwwEngine {
+                     });
+                 }
+                 check_sync_active(store)?;
+-                let completed = super::packaging::package_and_upload_asset_catalog(
++                let upload_result = super::packaging::package_and_upload_asset_catalog(
+                     sources, &root,
+                     &self.connection_root.join("external-storage").join("package-cache").join(&self.connection_id),
+                     &self.root_key, super::packaging::PackageLimits::from_capabilities(&self.capabilities)?,
+                     &mut journal, self.provider.as_ref(), &self.repository,
+                     &self.provider.preparation_progress(), cancel, protection,
+-                ).await?;
+-                publication.asset_catalogs.push(completed.catalog);
+-                store.external_lww_persist(&publication, &sealed).map_err(store_error)?;
++                ).await;
++                match upload_result {
++                    Ok(completed) => {
++                        publication.asset_catalogs.push(completed.catalog);
++                        store.external_lww_persist(&publication, &sealed).map_err(store_error)?;
++                        if let Some(vault) = self.provider.resume_vault() {
++                            let _ = journal.release_completed_sessions(vault.as_ref()).await;
++                        }
++                    }
++                    Err(error) => {
++                        if let Some(vault) = self.provider.resume_vault() {
++                            let _ = journal.release_completed_sessions(vault.as_ref()).await;
++                        }
++                        return Err(error);
++                    }
++                }
+             }
+         } else if !publication.assets.is_empty() || !publication.asset_catalogs.is_empty()
+             || !publication.controls.is_empty() || !publication.data_catalogs.is_empty()
+@@ -1418,25 +1464,37 @@ impl ExternalLwwEngine {
+                     sha256: body.sha256.clone(),
+                 };
+                 let mut finished = None;
++                let mut replaced_resume: Option<ResumeState> = None;
+                 {
+                     let saved = publication.bodies[index].resume.as_ref().map(Self::resume);
+                     match self.provider.reconcile_upload(&self.repository, &intent, saved.as_ref(), cancel).await? {
+                         UploadResolution::Complete(receipt) => finished = Some(receipt),
+-                        UploadResolution::Resumable(state) => publication.bodies[index].resume = Some(Self::saved(state)),
+-                        UploadResolution::RestartRequired => publication.bodies[index].resume = None,
++                        UploadResolution::Resumable(state) => {
++                            let next = Self::saved(state);
++                            if saved.as_ref().map(|s| &s.data) != Some(&next.data) {
++                                replaced_resume = saved;
++                            }
++                            publication.bodies[index].resume = Some(next);
++                        }
++                        UploadResolution::RestartRequired => {
++                            replaced_resume = publication.bodies[index].resume.take().map(|s| Self::resume(&s));
++                        }
+                         UploadResolution::Conflict => return Err(segment::corrupt()),
+                     }
++                    if let Some(receipt) = finished {
++                        Self::validate_receipt(&intent, &receipt)?;
++                        let completed_resume = publication.bodies[index].resume.take().map(|s| Self::resume(&s));
++                        publication.bodies[index].locator = Some(receipt.locator);
++                        publication.bodies[index].complete = true;
++                        store.external_lww_persist(&publication, &sealed).map_err(store_error)?;
++                        super::contract::release_resume_secret(self.provider.as_ref(), completed_resume.as_ref()).await;
++                        continue;
++                    }
+                     store
+                         .external_lww_persist(&publication, &sealed)
+                         .map_err(store_error)?;
+                 }
+-                if let Some(receipt) = finished {
+-                    Self::validate_receipt(&intent, &receipt)?;
+-                    publication.bodies[index].locator = Some(receipt.locator);
+-                    publication.bodies[index].complete = true;
+-                    store.external_lww_persist(&publication, &sealed).map_err(store_error)?;
+-                    continue;
+-                }
++                super::contract::release_resume_secret(self.provider.as_ref(), replaced_resume.as_ref()).await;
+                 if publication.bodies[index].resume.is_none() {
+                     publication.bodies[index].resume = self.provider
+                         .begin_upload(&self.repository, &intent, cancel).await?.map(Self::saved);
+@@ -1457,19 +1515,28 @@ impl ExternalLwwEngine {
+                 });
+             }
+             let mut failure = None;
++            let mut released_resumes = Vec::new();
+             while let Some((index, intent, outcome)) = active.next().await {
+-                let settled = (|| -> Result<()> {
++                let settled = (|| -> Result<Option<ResumeState>> {
+                     let receipt = outcome?;
+                     Self::validate_receipt(&intent, &receipt)?;
++                    let completed_resume = publication.bodies[index].resume.take().map(|s| Self::resume(&s));
+                     publication.bodies[index].locator = Some(receipt.locator);
+                     publication.bodies[index].complete = true;
+                     store.external_lww_persist(&publication, &sealed).map_err(store_error)?;
+-                    Ok(())
++                    Ok(completed_resume)
+                 })();
+-                if let Err(error) = settled {
+-                    if failure.is_none() { failure = Some(error); }
++                match settled {
++                    Ok(Some(resume)) => released_resumes.push(resume),
++                    Ok(None) => {}
++                    Err(error) => {
++                        if failure.is_none() { failure = Some(error); }
++                    }
+                 }
+             }
++            for resume in &released_resumes {
++                super::contract::release_resume_secret(self.provider.as_ref(), Some(resume)).await;
++            }
+             if let Some(error) = failure { return Err(error); }
+             next_body = end;
+         }
+@@ -1581,9 +1648,11 @@ impl ExternalLwwEngine {
+         if let Some(rooted_at_ms)=self.trusted_control_time() {
+             self.authorize_dependencies(store,&payload,rooted_at_ms)?;
+         }
++        let leaked_refs = Self::collect_publication_secret_refs(store.repository_root(), &publication);
+         store
+             .external_lww_finish_publication(&publication, &sealed, &references)
+             .map_err(store_error)?;
++        super::contract::release_secret_refs(self.provider.as_ref(), &leaked_refs).await;
+         if let Some(job) = &publication.asset_job {
+             crate::asset_repository::job_pins::DurableCasJob::open(store.repository_root(), &job.job_id)
+                 .and_then(|mut pins| pins.release(crate::asset_repository::job_pins::CasReleaseOutcome::Committed))
+@@ -1936,9 +2005,11 @@ impl ExternalLwwEngine {
+         } else {
+             None
+         };
++        let leaked_refs = Self::collect_publication_secret_refs(store.repository_root(), &publication);
+         store
+             .external_lww_settle_detached(&publication, references.as_ref())
+             .map_err(store_error)?;
++        super::contract::release_secret_refs(self.provider.as_ref(), &leaked_refs).await;
+         if let Some(job) = &publication.asset_job {
+             let outcome = if landed {
+                 crate::asset_repository::job_pins::CasReleaseOutcome::Committed
+@@ -2377,20 +2448,57 @@ impl ExternalLwwEngine {
          let mut future_error = None;
          let mut received = 0;
          let mut staged = 0;
@@ -299,7 +803,7 @@ index b9de9924a..68c8ead59 100644
              if segment::digest(&bytes) != hash {
                  return Err(segment::corrupt());
              }
-@@ -2399,6 +2437,7 @@ impl ExternalLwwEngine {
+@@ -2399,6 +2507,7 @@ impl ExternalLwwEngine {
              store.external_lww_verify_seen(&target, &writer, seq, &hash).map_err(store_error)?;
              if let Some(change) = payload.changes.iter().find(|change| change.stamp.physical_ms.0 > upper.0) {
                  future_error = Some(super::clock::future_change("receive", change.stamp.physical_ms.0, upper.0));
@@ -400,8 +904,127 @@ index 89d012e78..2e7a41450 100644
              provider.clear_read_barrier(&barrier);
          };
          tokio::pin!(staging);
+diff --git a/src-tauri/src/external_storage/progress.rs b/src-tauri/src/external_storage/progress.rs
+index 745b6bad5..7cda9a928 100644
+--- a/src-tauri/src/external_storage/progress.rs
++++ b/src-tauri/src/external_storage/progress.rs
+@@ -211,6 +211,7 @@ impl Drop for Guard {
+ struct ObservedProvider { provider: Arc<dyn Provider>, observer: Observer }
+ impl Provider for ObservedProvider {
+     fn transfer_concurrency(&self) -> usize { self.provider.transfer_concurrency() }
++    fn resume_vault(&self) -> Option<Arc<dyn super::auth::SecretVault>> { self.provider.resume_vault() }
+     fn progress_stage(&self, stage: &'static str) {
+         if let Some(run) = self.observer.current() { run.update(stage, |_| {}, true); }
+     }
+diff --git a/src-tauri/src/external_storage/providers/google_drive/provider.rs b/src-tauri/src/external_storage/providers/google_drive/provider.rs
+index 5a3b36b1d..e36b61e03 100644
+--- a/src-tauri/src/external_storage/providers/google_drive/provider.rs
++++ b/src-tauri/src/external_storage/providers/google_drive/provider.rs
+@@ -1045,6 +1045,10 @@ fn capabilities() -> Capabilities {
+ }
+ 
+ impl Provider for GoogleDrive {
++    fn resume_vault(&self) -> Option<std::sync::Arc<dyn crate::external_storage::auth::SecretVault>> {
++        Some(std::sync::Arc::clone(&self.dependencies.vault))
++    }
++
+     fn open_repository<'a>(
+         &'a self,
+         config: &'a ConnectionConfig,
+diff --git a/src-tauri/src/external_storage/providers/google_drive/tests.rs b/src-tauri/src/external_storage/providers/google_drive/tests.rs
+index e64d8aae5..33f66e77e 100644
+--- a/src-tauri/src/external_storage/providers/google_drive/tests.rs
++++ b/src-tauri/src/external_storage/providers/google_drive/tests.rs
+@@ -3079,3 +3079,24 @@ fn failed_rotation_persistence_never_publishes_a_new_cached_token() {
+         assert_eq!(test.vault.contents(SECRET).unwrap(), stored_secret(NOW_MS));
+     });
+ }
++
++#[test]
++fn google_drive_resume_secrets_are_released_through_provider_vault() {
++    runtime().block_on(async {
++        let payload = vec![7u8; 128];
++        let mut replies = open_existing_replies();
++        replies.push(ids_reply("generated-file-id-1"));
++        let server = WireServer::start(replies);
++        let test = deps_with(Some(stored_secret(NOW_MS + 3_600_000)));
++        assert_eq!(test.vault.entry_count(), 1);
++        let cancel = Cancellation::default();
++        let (provider, repository) = opened(&server, &test, &cancel).await;
++        let intent = intent(&repository, "obj-1", ObjectRole::Pack, &payload);
++        let resume = provider.begin_upload(&repository, &intent, &cancel).await.unwrap();
++        assert!(resume.is_some());
++        assert_eq!(test.vault.entry_count(), 2);
++        crate::external_storage::contract::release_resume_secret(provider.as_ref(), resume.as_ref()).await;
++        assert_eq!(test.vault.entry_count(), 1);
++        assert_eq!(test.vault.contents(SECRET).unwrap(), stored_secret(NOW_MS + 3_600_000));
++    });
++}
+diff --git a/src-tauri/src/external_storage/providers/onedrive/mod.rs b/src-tauri/src/external_storage/providers/onedrive/mod.rs
+index 9521def10..c58845b2b 100644
+--- a/src-tauri/src/external_storage/providers/onedrive/mod.rs
++++ b/src-tauri/src/external_storage/providers/onedrive/mod.rs
+@@ -1027,6 +1027,10 @@ impl OneDrive {
+ }
+ 
+ impl Provider for OneDrive {
++    fn resume_vault(&self) -> Option<std::sync::Arc<dyn crate::external_storage::auth::SecretVault>> {
++        Some(std::sync::Arc::clone(&self.deps.vault))
++    }
++
+     fn open_repository<'a>(
+         &'a self,
+         config: &'a ConnectionConfig,
+diff --git a/src-tauri/src/external_storage/recovery.rs b/src-tauri/src/external_storage/recovery.rs
+index b78b33ef9..663d06874 100644
+--- a/src-tauri/src/external_storage/recovery.rs
++++ b/src-tauri/src/external_storage/recovery.rs
+@@ -282,23 +282,27 @@ pub(crate) async fn publish_bootstrap(
+         sha256: digest,
+     };
+     let resume = provider.begin_upload(repository, &intent, cancel).await?;
+-    let receipt = match provider
+-        .create_object(repository, &intent, &source, resume.as_ref(), cancel)
+-        .await
+-    {
+-        Ok(receipt) => receipt,
+-        Err(error) if error.kind == ErrorKind::Transient => match provider
+-            .reconcile_upload(repository, &intent, resume.as_ref(), cancel)
+-            .await?
++    let outcome: Result<ObjectReceipt> = async {
++        match provider
++            .create_object(repository, &intent, &source, resume.as_ref(), cancel)
++            .await
+         {
+-            UploadResolution::Complete(receipt) => receipt,
+-            UploadResolution::Conflict => {
+-                return Err(ProviderError::new(ErrorKind::PreconditionFailed))
+-            }
+-            UploadResolution::Resumable(_) | UploadResolution::RestartRequired => return Err(error),
+-        },
+-        Err(error) => return Err(error),
+-    };
++            Ok(receipt) => Ok(receipt),
++            Err(error) if error.kind == ErrorKind::Transient => match provider
++                .reconcile_upload(repository, &intent, resume.as_ref(), cancel)
++                .await?
++            {
++                UploadResolution::Complete(receipt) => Ok(receipt),
++                UploadResolution::Conflict => {
++                    Err(ProviderError::new(ErrorKind::PreconditionFailed))
++                }
++                UploadResolution::Resumable(_) | UploadResolution::RestartRequired => Err(error),
++            },
++            Err(error) => Err(error),
++        }
++    }.await;
++    super::contract::release_resume_secret(provider, resume.as_ref()).await;
++    let receipt = outcome?;
+     if !receipt.complete || receipt.byte_length != intent.byte_length {
+         return Err(corrupt());
+     }
 diff --git a/src-tauri/src/external_storage/transfer_limit.rs b/src-tauri/src/external_storage/transfer_limit.rs
-index 5d0fc009d..0b534ec8e 100644
+index 5d0fc009d..14c1bf994 100644
 --- a/src-tauri/src/external_storage/transfer_limit.rs
 +++ b/src-tauri/src/external_storage/transfer_limit.rs
 @@ -3,7 +3,7 @@ use super::{capabilities::Capabilities, connection_store::ConnectionStore, contr
@@ -413,7 +1036,15 @@ index 5d0fc009d..0b534ec8e 100644
  pub(crate) fn validate(value: usize) -> Result<()> {
      if (1..=16).contains(&value) { Ok(()) } else { Err(ProviderError::new(ErrorKind::PreconditionFailed)) }
  }
-@@ -288,7 +288,7 @@ mod tests {
+@@ -101,6 +101,7 @@ pub(crate) fn wrap(root: &Path, connection_id: &str, provider: Arc<dyn Provider>
+ struct LimitedProvider { provider: Arc<dyn Provider>, limiter: Arc<Limiter> }
+ impl Provider for LimitedProvider {
+     fn transfer_concurrency(&self) -> usize { self.limiter.target() }
++    fn resume_vault(&self) -> Option<Arc<dyn super::auth::SecretVault>> { self.provider.resume_vault() }
+     fn progress_stage(&self, stage: &'static str) { self.provider.progress_stage(stage) }
+     fn preparation_progress(&self) -> Arc<PhaseProgress> { self.provider.preparation_progress() }
+     fn open_repository<'a>(&'a self, c: &'a ConnectionConfig, s: &'a SecretRef, m: OpenMode, x: &'a Cancellation) -> ProviderFuture<'a, (RepositoryHandle, Capabilities)> { self.provider.open_repository(c,s,m,x) }
+@@ -288,7 +289,7 @@ mod tests {
              assert_eq!(wrapped.transfer_concurrency(), 1);
              assert_eq!(super::super::progress::Observer::default().wrap(wrapped.clone()).transfer_concurrency(), 1);
              assert_eq!(reopened.transfer_concurrency(), 1);
@@ -422,7 +1053,7 @@ index 5d0fc009d..0b534ec8e 100644
              let cancel = Cancellation::default();
              let active = first.acquire(&cancel).await.unwrap();
              remove_connection(root.path(), "first").unwrap();
-@@ -296,7 +296,7 @@ mod tests {
+@@ -296,7 +297,7 @@ mod tests {
              ConnectionStore::open(root.path()).unwrap().insert(&stored).unwrap();
              let replacement = limiter(root.path(), "first").unwrap();
              assert!(!Arc::ptr_eq(&first, &replacement));
@@ -465,3 +1096,254 @@ index 2d8c535d6..3bc042a69 100644
                          let object = entered.recv().await.unwrap();
                          assert_eq!(object, member.object_id);
                          assert!(entered.try_recv().is_err());
+diff --git a/src-tauri/src/external_storage/usage.rs b/src-tauri/src/external_storage/usage.rs
+index 97633e30b..1ec8aa744 100644
+--- a/src-tauri/src/external_storage/usage.rs
++++ b/src-tauri/src/external_storage/usage.rs
+@@ -159,6 +159,7 @@ impl ObservedProvider {
+ }
+ impl Provider for ObservedProvider {
+     fn transfer_concurrency(&self) -> usize { self.provider.transfer_concurrency() }
++    fn resume_vault(&self) -> Option<std::sync::Arc<dyn super::auth::SecretVault>> { self.provider.resume_vault() }
+     fn progress_stage(&self, stage: &'static str) { self.provider.progress_stage(stage) }
+     fn preparation_progress(&self) -> std::sync::Arc<super::phase_progress::PhaseProgress> { self.provider.preparation_progress() }
+     fn open_repository<'a>(&'a self, c: &'a ConnectionConfig, s: &'a SecretRef, m: OpenMode, x: &'a Cancellation) -> ProviderFuture<'a, (RepositoryHandle, Capabilities)> { self.provider.open_repository(c,s,m,x) }
+diff --git a/src-tauri/src/persistent_store/commands.rs b/src-tauri/src/persistent_store/commands.rs
+index 8f03af0a4..e75c40fdf 100644
+--- a/src-tauri/src/persistent_store/commands.rs
++++ b/src-tauri/src/persistent_store/commands.rs
+@@ -757,6 +757,47 @@ fn start_retired_purge<R: tauri::Runtime>(app: &AppHandle<R>, state: &Persistent
+     }
+ }
+ 
++const STARTUP_CHECKPOINT_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
++
++/// Flushes WAL pages left over from the previous process once startup has
++/// settled: first passively on short-lived connections outside the store lock,
++/// then with a quick truncate under the store lock.
++fn start_startup_checkpoint<R: tauri::Runtime>(app: &AppHandle<R>) {
++    let app = app.clone();
++    let _ = std::thread::Builder::new()
++        .name("pds-startup-checkpoint".to_owned())
++        .spawn(move || {
++            std::thread::sleep(STARTUP_CHECKPOINT_DELAY);
++            let Some(state) = app.try_state::<PersistentStoreState>() else {
++                return;
++            };
++            let Ok(Some(guard)) = state.try_admit_renderer_operation() else {
++                return;
++            };
++            let Ok(app_data_dir) = crate::app_paths::data_root(&app) else {
++                return;
++            };
++            let persistent_dir = app_data_dir.join("persistent");
++            for file in [super::DATABASE_FILE, super::device_store::DEVICE_DATABASE_FILE] {
++                let path = persistent_dir.join(file);
++                if !path.exists() {
++                    continue;
++                }
++                if let Ok(conn) = crate::sqlite_open::open(&path) {
++                    let _ = conn.busy_timeout(std::time::Duration::ZERO);
++                    if let Err(error) = super::snapshot::checkpoint(&conn, CheckpointMode::Passive) {
++                        crate::nlog!("warn", "Startup passive checkpoint deferred for {file}: {error}");
++                    }
++                }
++            }
++            if let Err(error) = with_store_mutex_admitted(&state, &guard, |store| {
++                store.checkpoint_all_or_passive(CheckpointMode::Truncate)
++            }) {
++                crate::nlog!("warn", "Startup truncate checkpoint deferred: {error}");
++            }
++        });
++}
++
+ #[cfg(test)]
+ impl PersistentStoreState {
+     pub(crate) fn with_test_store(store: PersistentStore) -> Self {
+@@ -1008,6 +1049,7 @@ pub(crate) fn open_for_renderer<R: tauri::Runtime>(
+         crate::native_file_jobs::resume_snapshot_bodies_later(app);
+         // Jobs whose process ended before their spool was released.
+         crate::external_storage::leftovers::reclaim_terminal_spools_later(app, None);
++        start_startup_checkpoint(app);
+     }
+     Ok(opened)
+ }
+@@ -1315,26 +1357,40 @@ fn open_persistent_store(
+     }
+ 
+     let first_open = !state.opened_once.load(Ordering::Acquire);
+-    let mut persistent_store = PersistentStore::open_at_start_or_reopen(app_data_dir, first_open)?;
++    let mut persistent_store = PersistentStore::open_at_start_or_reopen(app_data_dir, first_open, !first_open)?;
+     let revision = persistent_store.revision()?;
+     crate::generation_diagnostics::root_bytes_observed(persistent_store.logical_root_bytes());
+     // The first open of the process lists what ended processes left while it still holds the
+     // store, so no work of this run can have created such a name yet.
+     if first_open {
++        let stage_started = std::time::Instant::now();
+         if let Err(error) = persistent_store.cleanup_image_geometry() {
+             crate::nlog!("warn", "Orphaned image geometry awaits cleanup: {error}");
+         }
++        crate::slow_log::record_stage("store open", "cleanup_image_geometry", stage_started);
++
++        let stage_started = std::time::Instant::now();
+         if let Ok(device) = persistent_store.device_store() {
+             if let Err(error) = super::device_store::now_ms().and_then(|now| super::external_lww::expire_proofs(device.connection(), now)) {
+                 crate::nlog!("warn", "Expired external proofs await cleanup: {error}");
+             }
+         }
++        crate::slow_log::record_stage("store open", "expire_proofs", stage_started);
++
++        let stage_started = std::time::Instant::now();
+         persistent_store.cleanup_external_jobs();
++        crate::slow_log::record_stage("store open", "cleanup_external_jobs", stage_started);
++
++        let stage_started = std::time::Instant::now();
+         crate::trust_boundary::remove_owned_entries_later(persistent_store.start_leftovers(), "Persistent store");
++        crate::slow_log::record_stage("store open", "start_leftovers", stage_started);
++
++        let stage_started = std::time::Instant::now();
+         match crate::server_sync::credentials::unnamed(&persistent_store) {
+             Ok(ids) => crate::server_sync::credentials::remove_unnamed_later(app_data_dir, ids),
+             Err(error) => crate::nlog!("warn", "Server credentials were not examined: {}", error.code),
+         }
++        crate::slow_log::record_stage("store open", "credentials_unnamed", stage_started);
+     }
+     *store = Some(persistent_store);
+     state.opened_once.store(true, Ordering::Release);
+@@ -2240,7 +2296,7 @@ pub(crate) fn pds_checkpoint(
+     state: State<'_, PersistentStoreState>,
+     mode: CheckpointMode,
+ ) -> Result<(), StoreError> {
+-    logged("pds_checkpoint", with_store(state, |store| store.checkpoint_or_passive(mode)))
++    logged("pds_checkpoint", with_store(state, |store| store.checkpoint_all_or_passive(mode)))
+ }
+ 
+ #[cfg(test)]
+diff --git a/src-tauri/src/persistent_store/device_store.rs b/src-tauri/src/persistent_store/device_store.rs
+index 6cc33bdac..96c912b8b 100644
+--- a/src-tauri/src/persistent_store/device_store.rs
++++ b/src-tauri/src/persistent_store/device_store.rs
+@@ -301,6 +301,7 @@ impl DeviceStore {
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
++            PRAGMA journal_size_limit = 67108864;
+             PRAGMA foreign_keys = OFF;
+             ",
+         )?;
+diff --git a/src-tauri/src/persistent_store/mod.rs b/src-tauri/src/persistent_store/mod.rs
+index c78c0ac6a..0632169cc 100644
+--- a/src-tauri/src/persistent_store/mod.rs
++++ b/src-tauri/src/persistent_store/mod.rs
+@@ -2041,10 +2041,14 @@ impl PersistentStore {
+     }
+ 
+     pub(crate) fn open(app_data_dir: &Path) -> StoreResult<Self> {
+-        Self::open_at_start_or_reopen(app_data_dir, true)
++        Self::open_at_start_or_reopen(app_data_dir, true, true)
+     }
+ 
+-    fn open_at_start_or_reopen(app_data_dir: &Path, startup: bool) -> StoreResult<Self> {
++    fn open_at_start_or_reopen(
++        app_data_dir: &Path,
++        startup: bool,
++        checkpoint_at_open: bool,
++    ) -> StoreResult<Self> {
+         static FIRST_OPEN: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+         let opened_at_ms = match FIRST_OPEN.get() {
+             Some(time) => *time,
+@@ -2067,8 +2071,10 @@ impl PersistentStore {
+         let snapshots_dir = snapshots_directory(app_data_dir);
+         std::fs::create_dir_all(&snapshots_dir)?;
+ 
++        let stage_started = std::time::Instant::now();
+         let mut connection = crate::sqlite_open::open(&database_path)?;
+         schema::initialize(&mut connection)?;
++        crate::slow_log::record_stage("store open", "schema_init", stage_started);
+         plugin_claim_eligibility::close(&connection)?;
+         recover_asset_object_deletions(&mut connection, app_data_dir)?;
+ 
+@@ -2104,7 +2110,9 @@ impl PersistentStore {
+         kei::sweep_abandoned(&snapshots_dir);
+ 
+         let active_readers = Arc::new(snapshot::ActiveReaderRegistry::default());
++        let device_started = std::time::Instant::now();
+         let device_store = open_device_store(&persistent_dir);
++        crate::slow_log::record_stage("store open", "open_device_store", device_started);
+         let mut store = Self {
+             opened_at_ms,
+             gc_instance: uuid::Uuid::new_v4().to_string(),
+@@ -2127,7 +2135,9 @@ impl PersistentStore {
+         if store.device_store.is_ok() && store.lww_recover_intents_at_open()? {
+             // A renderer reopening after maintenance can still own a stage between two commands.
+             if startup {
++                let sweep_started = std::time::Instant::now();
+                 store.sweep_temporary_rows(retained_stage.as_deref())?;
++                crate::slow_log::record_stage("store open", "sweep_temporary_rows", sweep_started);
+             }
+             // A pending intent replays against the revision it expected.
+             if let Err(error) = store.lww_repair_character_summaries() {
+@@ -2140,7 +2150,11 @@ impl PersistentStore {
+                 crate::nlog!("warn", "stale asset owner heads pending: {}", error);
+             }
+         }
+-        snapshot::checkpoint(&store.connection, CheckpointMode::Truncate)?;
++        if checkpoint_at_open {
++            let cp_started = std::time::Instant::now();
++            snapshot::checkpoint(&store.connection, CheckpointMode::Truncate)?;
++            crate::slow_log::record_stage("store open", "checkpoint", cp_started);
++        }
+         if store.device_store.is_ok() {
+             if let Err(error) = store.server_repair_residency_access() {
+                 crate::nlog!("warn", "server sync residency repair pending: {}", error.code);
+@@ -3384,6 +3398,26 @@ impl PersistentStore {
+         })
+     }
+ 
++    /// Checkpoints both the primary store and `device.sqlite` without waiting
++    /// on `busy_timeout`, so a busy device writer can never stall the global
++    /// store mutex.
++    pub(crate) fn checkpoint_all_or_passive(&self, mode: CheckpointMode) -> StoreResult<()> {
++        self.checkpoint_or_passive(mode)?;
++        if let Ok(device) = &self.device_store {
++            let conn = device.connection();
++            let result = without_waiting(conn, || match snapshot::checkpoint(conn, mode) {
++                Err(error) if mode == CheckpointMode::Truncate && checkpoint_was_busy(&error) => {
++                    snapshot::checkpoint(conn, CheckpointMode::Passive)
++                }
++                result => result,
++            });
++            if let Err(error) = result {
++                crate::nlog!("warn", "Device store checkpoint deferred: {error}");
++            }
++        }
++        Ok(())
++    }
++
+     #[cfg(test)]
+     pub(crate) fn snapshot_create_keeping(
+         &mut self,
+diff --git a/src-tauri/src/persistent_store/snapshot.rs b/src-tauri/src/persistent_store/snapshot.rs
+index 8c1c62537..f95d7dae3 100644
+--- a/src-tauri/src/persistent_store/snapshot.rs
++++ b/src-tauri/src/persistent_store/snapshot.rs
+@@ -611,10 +611,18 @@ pub(super) fn checkpoint(connection: &Connection, mode: CheckpointMode) -> Store
+         CheckpointMode::Passive => ("PASSIVE", false),
+         CheckpointMode::Truncate => ("TRUNCATE", true),
+     };
+-    let (busy, _, _): (i64, i64, i64) =
++    let started = Instant::now();
++    let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+         connection.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |row| {
+             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+         })?;
++    if started.elapsed() >= std::time::Duration::from_secs(5) {
++        crate::nlog!(
++            "warn",
++            "slow-operation: wal_checkpoint({mode}) took {} ms (busy={busy}, log={log_frames}, checkpointed={checkpointed_frames})",
++            started.elapsed().as_millis()
++        );
++    }
+     if reject_busy && busy != 0 {
+         return Err(StoreError::Store {
+             message: "truncate checkpoint could not complete because the database is busy"

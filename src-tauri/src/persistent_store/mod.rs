@@ -2041,10 +2041,14 @@ impl PersistentStore {
     }
 
     pub(crate) fn open(app_data_dir: &Path) -> StoreResult<Self> {
-        Self::open_at_start_or_reopen(app_data_dir, true)
+        Self::open_at_start_or_reopen(app_data_dir, true, true)
     }
 
-    fn open_at_start_or_reopen(app_data_dir: &Path, startup: bool) -> StoreResult<Self> {
+    fn open_at_start_or_reopen(
+        app_data_dir: &Path,
+        startup: bool,
+        checkpoint_at_open: bool,
+    ) -> StoreResult<Self> {
         static FIRST_OPEN: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
         let opened_at_ms = match FIRST_OPEN.get() {
             Some(time) => *time,
@@ -2067,8 +2071,10 @@ impl PersistentStore {
         let snapshots_dir = snapshots_directory(app_data_dir);
         std::fs::create_dir_all(&snapshots_dir)?;
 
+        let stage_started = std::time::Instant::now();
         let mut connection = crate::sqlite_open::open(&database_path)?;
         schema::initialize(&mut connection)?;
+        crate::slow_log::record_stage("store open", "schema_init", stage_started);
         plugin_claim_eligibility::close(&connection)?;
         recover_asset_object_deletions(&mut connection, app_data_dir)?;
 
@@ -2104,7 +2110,9 @@ impl PersistentStore {
         kei::sweep_abandoned(&snapshots_dir);
 
         let active_readers = Arc::new(snapshot::ActiveReaderRegistry::default());
+        let device_started = std::time::Instant::now();
         let device_store = open_device_store(&persistent_dir);
+        crate::slow_log::record_stage("store open", "open_device_store", device_started);
         let mut store = Self {
             opened_at_ms,
             gc_instance: uuid::Uuid::new_v4().to_string(),
@@ -2127,7 +2135,9 @@ impl PersistentStore {
         if store.device_store.is_ok() && store.lww_recover_intents_at_open()? {
             // A renderer reopening after maintenance can still own a stage between two commands.
             if startup {
+                let sweep_started = std::time::Instant::now();
                 store.sweep_temporary_rows(retained_stage.as_deref())?;
+                crate::slow_log::record_stage("store open", "sweep_temporary_rows", sweep_started);
             }
             // A pending intent replays against the revision it expected.
             if let Err(error) = store.lww_repair_character_summaries() {
@@ -2140,7 +2150,11 @@ impl PersistentStore {
                 crate::nlog!("warn", "stale asset owner heads pending: {}", error);
             }
         }
-        snapshot::checkpoint(&store.connection, CheckpointMode::Truncate)?;
+        if checkpoint_at_open {
+            let cp_started = std::time::Instant::now();
+            snapshot::checkpoint(&store.connection, CheckpointMode::Truncate)?;
+            crate::slow_log::record_stage("store open", "checkpoint", cp_started);
+        }
         if store.device_store.is_ok() {
             if let Err(error) = store.server_repair_residency_access() {
                 crate::nlog!("warn", "server sync residency repair pending: {}", error.code);
@@ -3382,6 +3396,26 @@ impl PersistentStore {
             }
             result => result,
         })
+    }
+
+    /// Checkpoints both the primary store and `device.sqlite` without waiting
+    /// on `busy_timeout`, so a busy device writer can never stall the global
+    /// store mutex.
+    pub(crate) fn checkpoint_all_or_passive(&self, mode: CheckpointMode) -> StoreResult<()> {
+        self.checkpoint_or_passive(mode)?;
+        if let Ok(device) = &self.device_store {
+            let conn = device.connection();
+            let result = without_waiting(conn, || match snapshot::checkpoint(conn, mode) {
+                Err(error) if mode == CheckpointMode::Truncate && checkpoint_was_busy(&error) => {
+                    snapshot::checkpoint(conn, CheckpointMode::Passive)
+                }
+                result => result,
+            });
+            if let Err(error) = result {
+                crate::nlog!("warn", "Device store checkpoint deferred: {error}");
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]

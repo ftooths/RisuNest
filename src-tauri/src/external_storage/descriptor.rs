@@ -108,27 +108,31 @@ pub(crate) async fn upload(
         sha256: digest,
     };
     let resume = provider.begin_upload(repository, &intent, cancel).await?;
-    let receipt = match provider
-        .create_object(repository, &intent, &source, resume.as_ref(), cancel)
-        .await
-    {
-        Ok(receipt) => receipt,
-        Err(error) if matches!(error.kind, ErrorKind::Transient) => {
-            match provider
-                .reconcile_upload(repository, &intent, resume.as_ref(), cancel)
-                .await?
-            {
-                UploadResolution::Complete(receipt) => receipt,
-                UploadResolution::Conflict => {
-                    return Err(ProviderError::new(ErrorKind::PreconditionFailed))
-                }
-                UploadResolution::Resumable(_) | UploadResolution::RestartRequired => {
-                    return Err(error)
+    let outcome: Result<super::contract::ObjectReceipt> = async {
+        match provider
+            .create_object(repository, &intent, &source, resume.as_ref(), cancel)
+            .await
+        {
+            Ok(receipt) => Ok(receipt),
+            Err(error) if matches!(error.kind, ErrorKind::Transient) => {
+                match provider
+                    .reconcile_upload(repository, &intent, resume.as_ref(), cancel)
+                    .await?
+                {
+                    UploadResolution::Complete(receipt) => Ok(receipt),
+                    UploadResolution::Conflict => {
+                        Err(ProviderError::new(ErrorKind::PreconditionFailed))
+                    }
+                    UploadResolution::Resumable(_) | UploadResolution::RestartRequired => {
+                        Err(error)
+                    }
                 }
             }
+            Err(error) => Err(error),
         }
-        Err(error) => return Err(error),
-    };
+    }.await;
+    super::contract::release_resume_secret(provider, resume.as_ref()).await;
+    let receipt = outcome?;
     if !receipt.complete || receipt.byte_length != intent.byte_length {
         return Err(corrupt());
     }

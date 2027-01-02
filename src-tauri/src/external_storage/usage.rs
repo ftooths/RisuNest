@@ -159,6 +159,7 @@ impl ObservedProvider {
 }
 impl Provider for ObservedProvider {
     fn transfer_concurrency(&self) -> usize { self.provider.transfer_concurrency() }
+    fn resume_vault(&self) -> Option<std::sync::Arc<dyn super::auth::SecretVault>> { self.provider.resume_vault() }
     fn progress_stage(&self, stage: &'static str) { self.provider.progress_stage(stage) }
     fn preparation_progress(&self) -> std::sync::Arc<super::phase_progress::PhaseProgress> { self.provider.preparation_progress() }
     fn open_repository<'a>(&'a self, c: &'a ConnectionConfig, s: &'a SecretRef, m: OpenMode, x: &'a Cancellation) -> ProviderFuture<'a, (RepositoryHandle, Capabilities)> { self.provider.open_repository(c,s,m,x) }

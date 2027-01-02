@@ -1027,6 +1027,10 @@ impl OneDrive {
 }
 
 impl Provider for OneDrive {
+    fn resume_vault(&self) -> Option<std::sync::Arc<dyn crate::external_storage::auth::SecretVault>> {
+        Some(std::sync::Arc::clone(&self.deps.vault))
+    }
+
     fn open_repository<'a>(
         &'a self,
         config: &'a ConnectionConfig,

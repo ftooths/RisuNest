@@ -1045,6 +1045,10 @@ fn capabilities() -> Capabilities {
 }
 
 impl Provider for GoogleDrive {
+    fn resume_vault(&self) -> Option<std::sync::Arc<dyn crate::external_storage::auth::SecretVault>> {
+        Some(std::sync::Arc::clone(&self.dependencies.vault))
+    }
+
     fn open_repository<'a>(
         &'a self,
         config: &'a ConnectionConfig,

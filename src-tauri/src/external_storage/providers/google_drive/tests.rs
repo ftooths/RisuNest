@@ -3079,3 +3079,24 @@ fn failed_rotation_persistence_never_publishes_a_new_cached_token() {
         assert_eq!(test.vault.contents(SECRET).unwrap(), stored_secret(NOW_MS));
     });
 }
+
+#[test]
+fn google_drive_resume_secrets_are_released_through_provider_vault() {
+    runtime().block_on(async {
+        let payload = vec![7u8; 128];
+        let mut replies = open_existing_replies();
+        replies.push(ids_reply("generated-file-id-1"));
+        let server = WireServer::start(replies);
+        let test = deps_with(Some(stored_secret(NOW_MS + 3_600_000)));
+        assert_eq!(test.vault.entry_count(), 1);
+        let cancel = Cancellation::default();
+        let (provider, repository) = opened(&server, &test, &cancel).await;
+        let intent = intent(&repository, "obj-1", ObjectRole::Pack, &payload);
+        let resume = provider.begin_upload(&repository, &intent, &cancel).await.unwrap();
+        assert!(resume.is_some());
+        assert_eq!(test.vault.entry_count(), 2);
+        crate::external_storage::contract::release_resume_secret(provider.as_ref(), resume.as_ref()).await;
+        assert_eq!(test.vault.entry_count(), 1);
+        assert_eq!(test.vault.contents(SECRET).unwrap(), stored_secret(NOW_MS + 3_600_000));
+    });
+}

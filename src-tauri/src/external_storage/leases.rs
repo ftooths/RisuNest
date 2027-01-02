@@ -481,21 +481,25 @@ async fn create_lease(
         ledger.record(&context.descriptor.repository_id, context.connection_id, &object_id, &document)?;
     }
     let resume = control_request(cancel, context.provider.begin_upload(context.repository, &intent, cancel)).await?;
-    let receipt = match control_request(cancel, context.provider.create_object(
-        context.repository, &intent, &source, resume.as_ref(), cancel,
-    )).await {
-        Ok(receipt) => receipt,
-        Err(error) if error.kind == ErrorKind::Transient => {
-            match control_request(cancel, context.provider.reconcile_upload(
-                context.repository, &intent, resume.as_ref(), cancel,
-            )).await? {
-                UploadResolution::Complete(receipt) => receipt,
-                UploadResolution::Conflict => return Err(corrupt()),
-                _ => return Err(error),
+    let outcome: Result<ObjectReceipt> = async {
+        match control_request(cancel, context.provider.create_object(
+            context.repository, &intent, &source, resume.as_ref(), cancel,
+        )).await {
+            Ok(receipt) => Ok(receipt),
+            Err(error) if error.kind == ErrorKind::Transient => {
+                match control_request(cancel, context.provider.reconcile_upload(
+                    context.repository, &intent, resume.as_ref(), cancel,
+                )).await? {
+                    UploadResolution::Complete(receipt) => Ok(receipt),
+                    UploadResolution::Conflict => Err(corrupt()),
+                    _ => Err(error),
+                }
             }
+            Err(error) => Err(error),
         }
-        Err(error) => return Err(error),
-    };
+    }.await;
+    super::contract::release_resume_secret(context.provider, resume.as_ref()).await;
+    let receipt = outcome?;
     validate_receipt(&intent, context.repository, &receipt)?;
     let (confirmed_id, confirmed) = read_lease(context, &receipt, cancel).await?;
     let after = context.clock.reading();

@@ -548,7 +548,7 @@ pub(crate) struct HeadReceipt {
     pub complete: bool,
 }
 /// Capability URLs stay in the vault; S3 progress alone cannot authorize requests.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "value", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum ResumeData {
     Secret(String),
@@ -621,8 +621,26 @@ pub(crate) enum ProviderOperation {
 }
 /// One call represents one provider operation. Each SDK subrequest, session
 /// control call and explicit owner retry passes the one-dispatch HTTP boundary.
+pub(crate) async fn release_resume_secret(provider: &dyn Provider, resume: Option<&ResumeState>) {
+    if let (Some(vault), Some(ResumeData::Secret(reference))) =
+        (provider.resume_vault(), resume.map(|state| &state.data))
+    {
+        let _ = vault.remove(&SecretRef(reference.clone())).await;
+    }
+}
+
+pub(crate) async fn release_secret_refs(provider: &dyn Provider, refs: &[String]) {
+    if refs.is_empty() { return; }
+    if let Some(vault) = provider.resume_vault() {
+        for reference in refs {
+            let _ = vault.remove(&SecretRef(reference.clone())).await;
+        }
+    }
+}
+
 pub(crate) trait Provider: Send + Sync {
     fn transfer_concurrency(&self) -> usize { 1 }
+    fn resume_vault(&self) -> Option<std::sync::Arc<dyn super::auth::SecretVault>> { None }
     fn progress_stage(&self, _stage: &'static str) {}
     fn preparation_progress(&self) -> std::sync::Arc<super::phase_progress::PhaseProgress> {
         super::phase_progress::PhaseProgress::silent()

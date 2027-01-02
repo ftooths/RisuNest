@@ -757,6 +757,47 @@ fn start_retired_purge<R: tauri::Runtime>(app: &AppHandle<R>, state: &Persistent
     }
 }
 
+const STARTUP_CHECKPOINT_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Flushes WAL pages left over from the previous process once startup has
+/// settled: first passively on short-lived connections outside the store lock,
+/// then with a quick truncate under the store lock.
+fn start_startup_checkpoint<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("pds-startup-checkpoint".to_owned())
+        .spawn(move || {
+            std::thread::sleep(STARTUP_CHECKPOINT_DELAY);
+            let Some(state) = app.try_state::<PersistentStoreState>() else {
+                return;
+            };
+            let Ok(Some(guard)) = state.try_admit_renderer_operation() else {
+                return;
+            };
+            let Ok(app_data_dir) = crate::app_paths::data_root(&app) else {
+                return;
+            };
+            let persistent_dir = app_data_dir.join("persistent");
+            for file in [super::DATABASE_FILE, super::device_store::DEVICE_DATABASE_FILE] {
+                let path = persistent_dir.join(file);
+                if !path.exists() {
+                    continue;
+                }
+                if let Ok(conn) = crate::sqlite_open::open(&path) {
+                    let _ = conn.busy_timeout(std::time::Duration::ZERO);
+                    if let Err(error) = super::snapshot::checkpoint(&conn, CheckpointMode::Passive) {
+                        crate::nlog!("warn", "Startup passive checkpoint deferred for {file}: {error}");
+                    }
+                }
+            }
+            if let Err(error) = with_store_mutex_admitted(&state, &guard, |store| {
+                store.checkpoint_all_or_passive(CheckpointMode::Truncate)
+            }) {
+                crate::nlog!("warn", "Startup truncate checkpoint deferred: {error}");
+            }
+        });
+}
+
 #[cfg(test)]
 impl PersistentStoreState {
     pub(crate) fn with_test_store(store: PersistentStore) -> Self {
@@ -1008,6 +1049,7 @@ pub(crate) fn open_for_renderer<R: tauri::Runtime>(
         crate::native_file_jobs::resume_snapshot_bodies_later(app);
         // Jobs whose process ended before their spool was released.
         crate::external_storage::leftovers::reclaim_terminal_spools_later(app, None);
+        start_startup_checkpoint(app);
     }
     Ok(opened)
 }
@@ -1315,26 +1357,40 @@ fn open_persistent_store(
     }
 
     let first_open = !state.opened_once.load(Ordering::Acquire);
-    let mut persistent_store = PersistentStore::open_at_start_or_reopen(app_data_dir, first_open)?;
+    let mut persistent_store = PersistentStore::open_at_start_or_reopen(app_data_dir, first_open, !first_open)?;
     let revision = persistent_store.revision()?;
     crate::generation_diagnostics::root_bytes_observed(persistent_store.logical_root_bytes());
     // The first open of the process lists what ended processes left while it still holds the
     // store, so no work of this run can have created such a name yet.
     if first_open {
+        let stage_started = std::time::Instant::now();
         if let Err(error) = persistent_store.cleanup_image_geometry() {
             crate::nlog!("warn", "Orphaned image geometry awaits cleanup: {error}");
         }
+        crate::slow_log::record_stage("store open", "cleanup_image_geometry", stage_started);
+
+        let stage_started = std::time::Instant::now();
         if let Ok(device) = persistent_store.device_store() {
             if let Err(error) = super::device_store::now_ms().and_then(|now| super::external_lww::expire_proofs(device.connection(), now)) {
                 crate::nlog!("warn", "Expired external proofs await cleanup: {error}");
             }
         }
+        crate::slow_log::record_stage("store open", "expire_proofs", stage_started);
+
+        let stage_started = std::time::Instant::now();
         persistent_store.cleanup_external_jobs();
+        crate::slow_log::record_stage("store open", "cleanup_external_jobs", stage_started);
+
+        let stage_started = std::time::Instant::now();
         crate::trust_boundary::remove_owned_entries_later(persistent_store.start_leftovers(), "Persistent store");
+        crate::slow_log::record_stage("store open", "start_leftovers", stage_started);
+
+        let stage_started = std::time::Instant::now();
         match crate::server_sync::credentials::unnamed(&persistent_store) {
             Ok(ids) => crate::server_sync::credentials::remove_unnamed_later(app_data_dir, ids),
             Err(error) => crate::nlog!("warn", "Server credentials were not examined: {}", error.code),
         }
+        crate::slow_log::record_stage("store open", "credentials_unnamed", stage_started);
     }
     *store = Some(persistent_store);
     state.opened_once.store(true, Ordering::Release);
@@ -2240,7 +2296,7 @@ pub(crate) fn pds_checkpoint(
     state: State<'_, PersistentStoreState>,
     mode: CheckpointMode,
 ) -> Result<(), StoreError> {
-    logged("pds_checkpoint", with_store(state, |store| store.checkpoint_or_passive(mode)))
+    logged("pds_checkpoint", with_store(state, |store| store.checkpoint_all_or_passive(mode)))
 }
 
 #[cfg(test)]

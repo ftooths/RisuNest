@@ -790,6 +790,23 @@ impl ExternalLwwEngine {
             sha256: segment::digest(bytes),
         }
     }
+    fn collect_publication_secret_refs(root: &std::path::Path, publication: &SealedPublication) -> Vec<String> {
+        let mut refs = Vec::new();
+        if let Some(super::contract::ResumeData::Secret(reference)) = publication.resume.as_ref().map(|state| &state.data) {
+            refs.push(reference.clone());
+        }
+        for body in &publication.bodies {
+            if let Some(super::contract::ResumeData::Secret(reference)) = body.resume.as_ref().map(|state| &state.data) {
+                refs.push(reference.clone());
+            }
+        }
+        if let Some(job) = &publication.asset_job {
+            let dir = root.join("external-storage").join("lww-publications").join(&job.job_id);
+            refs.extend(super::journal::TransferJournal::collect_secret_refs(&dir));
+            refs.extend(super::journal::TransferJournal::collect_secret_refs(&dir.join("data")));
+        }
+        refs
+    }
     fn resume(state: &UploadState) -> ResumeState {
         ResumeState {
             data: state.data.clone(),
@@ -1150,10 +1167,12 @@ impl ExternalLwwEngine {
                 if publication.dispatched {
                     return Err(super::clock::future_change("publish", future.stamp.physical_ms.0, upper));
                 }
+                let leaked_refs = Self::collect_publication_secret_refs(store.repository_root(), &publication);
                 self.repair_unsent(store, authority, &publication.entries)?;
                 store
                     .external_lww_abandon_unsent(&self.target_scope(), &writer)
                     .map_err(store_error)?;
+                super::contract::release_secret_refs(self.provider.as_ref(), &leaked_refs).await;
                 if let Some(job) = &publication.asset_job {
                     crate::asset_repository::job_pins::DurableCasJob::open(store.repository_root(), &job.job_id)
                         .and_then(|mut pins| pins.release(crate::asset_repository::job_pins::CasReleaseOutcome::Aborted))
@@ -1319,14 +1338,27 @@ impl ExternalLwwEngine {
                     // Written under the data root of the run that froze it.
                     source:super::content_store::ObjectSource::File(crate::app_paths::relocated_external_storage_path(&control.source,&root)),
                 }).collect();
-                let completed=super::packaging::package_and_upload_control_catalog(
+                let upload_result = super::packaging::package_and_upload_control_catalog(
                     sources,&root,&self.connection_root.join("external-storage").join("package-cache").join(&self.connection_id),
                     &self.root_key,super::packaging::PackageLimits::from_capabilities(&self.capabilities)?,
                     &mut journal,self.provider.as_ref(),&self.repository,
                     &self.provider.preparation_progress(),cancel,protection,
-                ).await?;
-                publication.data_catalogs.push(completed.catalog);
-                store.external_lww_persist(&publication,&sealed).map_err(store_error)?;
+                ).await;
+                match upload_result {
+                    Ok(completed) => {
+                        publication.data_catalogs.push(completed.catalog);
+                        store.external_lww_persist(&publication,&sealed).map_err(store_error)?;
+                        if let Some(vault) = self.provider.resume_vault() {
+                            let _ = journal.release_completed_sessions(vault.as_ref()).await;
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(vault) = self.provider.resume_vault() {
+                            let _ = journal.release_completed_sessions(vault.as_ref()).await;
+                        }
+                        return Err(error);
+                    }
+                }
             }
             for catalog in &publication.data_catalogs {
                 store.external_lww_witness_data_catalog(&self.target_scope(),catalog,
@@ -1372,15 +1404,28 @@ impl ExternalLwwEngine {
                     });
                 }
                 check_sync_active(store)?;
-                let completed = super::packaging::package_and_upload_asset_catalog(
+                let upload_result = super::packaging::package_and_upload_asset_catalog(
                     sources, &root,
                     &self.connection_root.join("external-storage").join("package-cache").join(&self.connection_id),
                     &self.root_key, super::packaging::PackageLimits::from_capabilities(&self.capabilities)?,
                     &mut journal, self.provider.as_ref(), &self.repository,
                     &self.provider.preparation_progress(), cancel, protection,
-                ).await?;
-                publication.asset_catalogs.push(completed.catalog);
-                store.external_lww_persist(&publication, &sealed).map_err(store_error)?;
+                ).await;
+                match upload_result {
+                    Ok(completed) => {
+                        publication.asset_catalogs.push(completed.catalog);
+                        store.external_lww_persist(&publication, &sealed).map_err(store_error)?;
+                        if let Some(vault) = self.provider.resume_vault() {
+                            let _ = journal.release_completed_sessions(vault.as_ref()).await;
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(vault) = self.provider.resume_vault() {
+                            let _ = journal.release_completed_sessions(vault.as_ref()).await;
+                        }
+                        return Err(error);
+                    }
+                }
             }
         } else if !publication.assets.is_empty() || !publication.asset_catalogs.is_empty()
             || !publication.controls.is_empty() || !publication.data_catalogs.is_empty()
@@ -1419,25 +1464,37 @@ impl ExternalLwwEngine {
                     sha256: body.sha256.clone(),
                 };
                 let mut finished = None;
+                let mut replaced_resume: Option<ResumeState> = None;
                 {
                     let saved = publication.bodies[index].resume.as_ref().map(Self::resume);
                     match self.provider.reconcile_upload(&self.repository, &intent, saved.as_ref(), cancel).await? {
                         UploadResolution::Complete(receipt) => finished = Some(receipt),
-                        UploadResolution::Resumable(state) => publication.bodies[index].resume = Some(Self::saved(state)),
-                        UploadResolution::RestartRequired => publication.bodies[index].resume = None,
+                        UploadResolution::Resumable(state) => {
+                            let next = Self::saved(state);
+                            if saved.as_ref().map(|s| &s.data) != Some(&next.data) {
+                                replaced_resume = saved;
+                            }
+                            publication.bodies[index].resume = Some(next);
+                        }
+                        UploadResolution::RestartRequired => {
+                            replaced_resume = publication.bodies[index].resume.take().map(|s| Self::resume(&s));
+                        }
                         UploadResolution::Conflict => return Err(segment::corrupt()),
+                    }
+                    if let Some(receipt) = finished {
+                        Self::validate_receipt(&intent, &receipt)?;
+                        let completed_resume = publication.bodies[index].resume.take().map(|s| Self::resume(&s));
+                        publication.bodies[index].locator = Some(receipt.locator);
+                        publication.bodies[index].complete = true;
+                        store.external_lww_persist(&publication, &sealed).map_err(store_error)?;
+                        super::contract::release_resume_secret(self.provider.as_ref(), completed_resume.as_ref()).await;
+                        continue;
                     }
                     store
                         .external_lww_persist(&publication, &sealed)
                         .map_err(store_error)?;
                 }
-                if let Some(receipt) = finished {
-                    Self::validate_receipt(&intent, &receipt)?;
-                    publication.bodies[index].locator = Some(receipt.locator);
-                    publication.bodies[index].complete = true;
-                    store.external_lww_persist(&publication, &sealed).map_err(store_error)?;
-                    continue;
-                }
+                super::contract::release_resume_secret(self.provider.as_ref(), replaced_resume.as_ref()).await;
                 if publication.bodies[index].resume.is_none() {
                     publication.bodies[index].resume = self.provider
                         .begin_upload(&self.repository, &intent, cancel).await?.map(Self::saved);
@@ -1458,18 +1515,27 @@ impl ExternalLwwEngine {
                 });
             }
             let mut failure = None;
+            let mut released_resumes = Vec::new();
             while let Some((index, intent, outcome)) = active.next().await {
-                let settled = (|| -> Result<()> {
+                let settled = (|| -> Result<Option<ResumeState>> {
                     let receipt = outcome?;
                     Self::validate_receipt(&intent, &receipt)?;
+                    let completed_resume = publication.bodies[index].resume.take().map(|s| Self::resume(&s));
                     publication.bodies[index].locator = Some(receipt.locator);
                     publication.bodies[index].complete = true;
                     store.external_lww_persist(&publication, &sealed).map_err(store_error)?;
-                    Ok(())
+                    Ok(completed_resume)
                 })();
-                if let Err(error) = settled {
-                    if failure.is_none() { failure = Some(error); }
+                match settled {
+                    Ok(Some(resume)) => released_resumes.push(resume),
+                    Ok(None) => {}
+                    Err(error) => {
+                        if failure.is_none() { failure = Some(error); }
+                    }
                 }
+            }
+            for resume in &released_resumes {
+                super::contract::release_resume_secret(self.provider.as_ref(), Some(resume)).await;
             }
             if let Some(error) = failure { return Err(error); }
             next_body = end;
@@ -1582,9 +1648,11 @@ impl ExternalLwwEngine {
         if let Some(rooted_at_ms)=self.trusted_control_time() {
             self.authorize_dependencies(store,&payload,rooted_at_ms)?;
         }
+        let leaked_refs = Self::collect_publication_secret_refs(store.repository_root(), &publication);
         store
             .external_lww_finish_publication(&publication, &sealed, &references)
             .map_err(store_error)?;
+        super::contract::release_secret_refs(self.provider.as_ref(), &leaked_refs).await;
         if let Some(job) = &publication.asset_job {
             crate::asset_repository::job_pins::DurableCasJob::open(store.repository_root(), &job.job_id)
                 .and_then(|mut pins| pins.release(crate::asset_repository::job_pins::CasReleaseOutcome::Committed))
@@ -1937,9 +2005,11 @@ impl ExternalLwwEngine {
         } else {
             None
         };
+        let leaked_refs = Self::collect_publication_secret_refs(store.repository_root(), &publication);
         store
             .external_lww_settle_detached(&publication, references.as_ref())
             .map_err(store_error)?;
+        super::contract::release_secret_refs(self.provider.as_ref(), &leaked_refs).await;
         if let Some(job) = &publication.asset_job {
             let outcome = if landed {
                 crate::asset_repository::job_pins::CasReleaseOutcome::Committed

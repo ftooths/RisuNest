@@ -211,6 +211,7 @@ impl Drop for Guard {
 struct ObservedProvider { provider: Arc<dyn Provider>, observer: Observer }
 impl Provider for ObservedProvider {
     fn transfer_concurrency(&self) -> usize { self.provider.transfer_concurrency() }
+    fn resume_vault(&self) -> Option<Arc<dyn super::auth::SecretVault>> { self.provider.resume_vault() }
     fn progress_stage(&self, stage: &'static str) {
         if let Some(run) = self.observer.current() { run.update(stage, |_| {}, true); }
     }

@@ -175,11 +175,17 @@ pub(crate) fn ids(root: &Path, purpose: Purpose) -> Result<Vec<String>, String> 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err("secret-index-unavailable".into()),
     }
+    let prefix = format!("{}--", purpose.name());
     let mut ids = Vec::new();
     for file in fs::read_dir(&directory).map_err(|_| "secret-index-unavailable")? {
-        let path = file.map_err(|_| "secret-index-unavailable")?.path();
-        if let Ok(entry) = read_inventory_entry(root, &path, true) {
-            if entry.purpose == purpose { ids.push(entry.id); }
+        let entry = file.map_err(|_| "secret-index-unavailable")?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(&prefix) || !name.ends_with(".json") {
+            continue;
+        }
+        if let Ok(parsed) = read_inventory_entry(root, &entry.path(), true) {
+            if parsed.purpose == purpose { ids.push(parsed.id); }
         }
     }
     Ok(ids)
@@ -475,5 +481,20 @@ mod tests {
             );
             fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn ids_filters_by_purpose_prefix_without_reading_unrelated_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let server_id = uuid::Uuid::new_v4().to_string();
+        let provider_id = uuid::Uuid::new_v4().to_string();
+        tracked_write(root.path(), Purpose::ServerSync, &server_id, || Ok(())).unwrap();
+        tracked_write(root.path(), Purpose::Provider, &provider_id, || Ok(())).unwrap();
+        let directory = ensure_directory(root.path()).unwrap();
+        // Even a corrupt provider entry or unrelated file must not interfere with Purpose::ServerSync listing.
+        fs::write(directory.join("provider--corrupt.json"), b"{").unwrap();
+        fs::write(directory.join("unrelated.txt"), b"x").unwrap();
+        assert_eq!(ids(root.path(), Purpose::ServerSync).unwrap(), vec![server_id]);
+        assert_eq!(ids(root.path(), Purpose::Provider).unwrap(), vec![provider_id]);
     }
 }

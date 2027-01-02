@@ -1277,6 +1277,61 @@ impl TransferJournal {
         }
         Ok(())
     }
+
+    /// Releases every sealed upload session in an ephemeral journal (completed
+    /// or not) right before its temporary directory is discarded.
+    pub(crate) async fn release_all_sessions(
+        &mut self,
+        vault: &dyn super::auth::SecretVault,
+    ) -> Result<()> {
+        let entries = {
+            let mut query = self.db.prepare("SELECT id,resume FROM objects WHERE resume IS NOT NULL").map_err(storage)?;
+            let rows = query
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(storage)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(storage)?
+        };
+        for (id, encoded) in entries {
+            if let Ok(resume) = serde_json::from_str::<StoredResume>(&encoded) {
+                if let super::contract::ResumeData::Secret(reference) = resume.data {
+                    let _ = vault.remove(&SecretRef(reference)).await;
+                }
+            }
+            let _ = self.db.execute("UPDATE objects SET resume=NULL WHERE id=?1", [id]);
+        }
+        Ok(())
+    }
+
+    /// Read-only scan of all `ResumeData::Secret` references stored in
+    /// `directory/transfers.sqlite`, used before an ended publication directory
+    /// is deleted so callers can remove them after durability commits.
+    pub(crate) fn collect_secret_refs(directory: &Path) -> Vec<String> {
+        let path = directory.join("transfers.sqlite");
+        if !path.is_file() {
+            return Vec::new();
+        }
+        let Ok(db) = crate::sqlite_open::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+            return Vec::new();
+        };
+        let Ok(mut query) = db.prepare("SELECT resume FROM objects WHERE resume IS NOT NULL") else {
+            return Vec::new();
+        };
+        let Ok(rows) = query.query_map([], |row| row.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        let mut refs = Vec::new();
+        for encoded in rows.flatten() {
+            if let Ok(resume) = serde_json::from_str::<StoredResume>(&encoded) {
+                if let super::contract::ResumeData::Secret(reference) = resume.data {
+                    refs.push(reference);
+                }
+            }
+        }
+        refs
+    }
 }
 
 #[cfg(test)]
