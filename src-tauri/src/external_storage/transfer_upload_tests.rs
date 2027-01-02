@@ -175,7 +175,7 @@ fn lowered_limit_drains_uploads_before_recovery_reads_and_resumes_ready_members(
     use crate::external_storage::{transfer_factory_tests, transfer_limit};
     runtime().block_on(async {
         let root = tempfile::tempdir().unwrap();
-        let (mut journal, members) = prepare_wave(&root.path().join("job"), 6);
+        let (mut journal, members) = prepare_wave(&root.path().join("job"), transfer_limit::DEFAULT + 2);
         transfer_factory_tests::save(root.path(), "connection",
             Descriptor::new("format-repository".into(), None).unwrap(), fake::locator());
         let (mut gate, mut entered) = GateProvider::new();
@@ -190,9 +190,9 @@ fn lowered_limit_drains_uploads_before_recovery_reads_and_resumes_ready_members(
             tokio::pin!(wave);
             let first = tokio::time::timeout(std::time::Duration::from_secs(20), async {
                 let mut first = Vec::new();
-                while first.len() < 4 {
+                while first.len() < transfer_limit::DEFAULT {
                     tokio::select! {
-                        result = &mut wave => panic!("wave ended before four active bodies: {result:?}"),
+                        result = &mut wave => panic!("wave ended before {} active bodies: {result:?}", transfer_limit::DEFAULT),
                         object = entered.recv() => first.push(object.unwrap()),
                     }
                 }
@@ -206,7 +206,7 @@ fn lowered_limit_drains_uploads_before_recovery_reads_and_resumes_ready_members(
             for object in &first[1..] { gate.release(object); }
             let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
                 tokio::join!(wave.as_mut(), async {
-                    for member in &members[4..] {
+                    for member in &members[transfer_limit::DEFAULT..] {
                         let object = entered.recv().await.unwrap();
                         assert_eq!(object, member.object_id);
                         assert!(entered.try_recv().is_err());
